@@ -88,6 +88,12 @@ serves the UI, which then subscribes to the same URL over WebSocket and:
   link up), live-updating with per-row flashes on every relevant commit
 - lets you click any scalar to edit it in place (PUT to that pointer), or
   edit the whole subtree as raw JSON — formulas round-trip intact
+- marks every formula with an `ƒ` badge that opens a formula editor: syntax
+  highlighting, a `format` button, completion of the members of each
+  parameter's current value (and of pointer segments in the parameter
+  list), and a live preview of the result — evaluated by the server on the
+  unsaved text, and re-run as the document changes. JavaScript formulas
+  open in it automatically; type `=js(` in any scalar to start one
 - shows connection status, current version, and a change-event log
 - reconnects automatically with backoff, resyncing via a fresh snapshot
 
@@ -174,6 +180,13 @@ curl 'localhost:8080/doc/total?raw=true'           # {"$formula": ..., "$value":
 # Every formula in the document (path + expression), sorted by path
 curl localhost:8080/formulas
 # → {"formulas":[{"expr":"sum(/cart/prices) * 1.08","path":"/total"}],"version":7}
+
+# Try a formula without saving it: what would it evaluate to at this path?
+curl -X POST localhost:8080/formulas/preview -H 'content-type: application/json' \
+  -d '{"path": "/total", "expr": "sum(/cart/prices) * 2"}'
+# → {"deps":["/cart/prices"],"value":84,"version":7}
+# Evaluation errors come back as the "#ERR: ..." value a write would store;
+# a parse error is 400 and a formula that reads its own path is 422.
 
 # Subscribe by upgrading the document URL itself: snapshot first, then
 # RFC 6902 patches relative to the subscription root — pipe them into any
@@ -575,7 +588,8 @@ under it, on `/` it also manages principals).
   a view at `/leaderboard` can publish aggregates of `/raw_scores` to
   readers who can't see the raw data.
 - **Conditions need read** (`/txn` conditions, JSON Patch `test`,
-  `If-Match`) — they reveal values. `GET /formulas` lists only readable
+  `If-Match`) — they reveal values. `POST /formulas/preview` is checked
+  like the write it stands in for. `GET /formulas` lists only readable
   formulas. ETags/versions reveal activity timing; that's accepted.
 - **Live streams are re-validated** on every identity change and at
   credential expiry: revoke a key, a grant, or disable an account and its

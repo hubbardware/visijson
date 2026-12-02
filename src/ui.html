@@ -20,6 +20,7 @@
     --amber: #ffb454;
     --red: #ff6b6b;
     --blue: #6fb3ff;
+    --violet: #c9a6ff;
     --mono: "Berkeley Mono", "JetBrains Mono", "Cascadia Code", "Fira Code",
             "SF Mono", ui-monospace, Menlo, Consolas, monospace;
   }
@@ -190,6 +191,53 @@
     padding: 12px 14px;
     box-shadow: inset 0 2px 10px rgba(0, 0, 0, 0.5);
   }
+  /* ---------------------------------------------------- formula editor */
+  .fx-code { position: relative; flex: 1; min-height: 0; background: var(--panel-deep); }
+  .fx-code pre, .editor .fx-code textarea {
+    position: absolute; inset: 0; margin: 0;
+    padding: 12px 14px; border: none; outline: none;
+    font: inherit; line-height: inherit; tab-size: 2;
+    white-space: pre; overflow: auto;
+    scrollbar-width: thin; scrollbar-color: var(--line-bright) transparent;
+  }
+  .fx-code pre { pointer-events: none; overflow: hidden; color: var(--text); }
+  /* the textarea carries the caret and selection; the <pre> under it the color */
+  .editor .fx-code textarea {
+    flex: none; resize: none; box-shadow: none;
+    color: transparent; background: transparent; caret-color: var(--green);
+  }
+  .t-kw, .t-lit { color: var(--blue); }
+  .t-str, .t-re { color: var(--green); }
+  .t-num, .t-ptr { color: var(--amber); }
+  .t-com { color: var(--dim); font-style: italic; }
+  .t-par { color: var(--violet); }
+  .t-fn { color: var(--blue); }
+  .fx-menu {
+    display: none; position: absolute; z-index: 5;
+    min-width: 180px; max-width: 460px; max-height: 190px; overflow: auto;
+    background: var(--panel); border: 1px solid var(--line-bright); border-radius: 3px;
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.6);
+  }
+  .fx-menu.show { display: block; }
+  .fx-item { display: flex; gap: 16px; justify-content: space-between; padding: 1px 8px; cursor: pointer; white-space: nowrap; }
+  .fx-item.sel { background: rgba(63, 224, 143, 0.14); color: var(--green); }
+  .fx-item .hint { color: var(--dim); overflow: hidden; text-overflow: ellipsis; }
+  .fx-inputs {
+    display: flex; flex-wrap: wrap; gap: 6px; padding: 6px 12px;
+    border-top: 1px solid var(--line); font-size: 11px;
+  }
+  .fx-inputs:empty { display: none; }
+  .fx-chip { color: var(--violet); border: 1px solid var(--line-bright); border-radius: 3px; padding: 0 6px; }
+  .fx-chip.missing { color: var(--amber); border-style: dashed; }
+  .fx-preview { flex: 0 0 34%; display: flex; flex-direction: column; min-height: 0; border-top: 1px solid var(--line); }
+  .fx-preview pre { flex: 1; overflow: auto; margin: 0; padding: 8px 14px; font: inherit; white-space: pre-wrap; word-break: break-word; }
+  .fx-preview .err { color: var(--red); }
+  .fx-badge {
+    margin-left: 8px; padding: 0 5px; cursor: pointer;
+    color: var(--violet); border: 1px solid var(--line-bright); border-radius: 3px;
+    font-size: 11px; font-style: italic;
+  }
+  .fx-badge:hover { color: var(--green); border-color: var(--green); }
   .stale-note {
     display: none;
     padding: 6px 12px;
@@ -279,6 +327,28 @@
           <button id="cancelBtn">cancel</button>
         </div>
       </div>
+      <div class="editor" id="fx">
+        <div class="fx-code">
+          <pre id="fxHl" aria-hidden="true"></pre>
+          <textarea id="fxArea" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+          <div class="fx-menu" id="fxMenu"></div>
+        </div>
+        <div class="fx-inputs" id="fxInputs"></div>
+        <div class="fx-preview">
+          <div class="panel-head" style="border-bottom:none">
+            <span>preview</span>
+            <span id="fxStatus"></span>
+          </div>
+          <pre id="fxOut"></pre>
+        </div>
+        <div class="panel-head" style="border-top:1px solid var(--line);border-bottom:none">
+          <span id="fxHint"></span>
+          <span class="spacer"></span>
+          <button id="fxFormat" title="re-indent the formula">format</button>
+          <button id="fxSave" title="Ctrl/Cmd+Enter">save</button>
+          <button id="fxCancel">cancel</button>
+        </div>
+      </div>
     </section>
     <section class="panel">
       <div class="panel-head"><span>change events</span></div>
@@ -333,6 +403,7 @@ const state = {
   editing: false,
   inlineEditing: false,
   pendingChanged: null,
+  formulas: new Map(),
   logCount: 0,
   reconnectDelay: 400,
 };
@@ -429,6 +500,8 @@ function emit(rows, v, relPath, depth, key, trailingComma) {
     if (key !== null) { r.appendChild(keyEl(key, relPath)); r.appendChild(punct(": ")); }
     r.appendChild(scalarEl(v, relPath));
     if (trailingComma) r.appendChild(punct(","));
+    const badge = formulaBadge(relPath);
+    if (badge) r.appendChild(badge);
     rows.push(r);
     return;
   }
@@ -436,6 +509,8 @@ function emit(rows, v, relPath, depth, key, trailingComma) {
   const head = mkRow(depth, relPath);
   if (key !== null) { head.appendChild(keyEl(key, relPath)); head.appendChild(punct(": ")); }
   head.appendChild(punct(entries.length ? open : open + close + (trailingComma ? "," : "")));
+  const badge = formulaBadge(relPath);
+  if (badge) head.appendChild(badge);
   rows.push(head);
   if (!entries.length) return;
   entries.forEach(([k, child], idx) => {
@@ -481,11 +556,17 @@ async function inlineEdit(span, current, relPath) {
       if (raw && typeof raw === "object" && "$formula" in raw) display = "=" + raw["$formula"];
     }
   } catch { /* fetch failed — fall back to editing the plain value */ }
+  // JavaScript doesn't fit a one-line input: it gets the formula editor.
+  if (/^=\s*js\s*\(/.test(display)) {
+    state.inlineEditing = false;
+    openFx(state.pointer + relPath, display.slice(1));
+    return;
+  }
   const input = document.createElement("input");
   input.className = "inline-input";
   input.value = display;
   input.size = Math.max(input.value.length + 2, 8);
-  input.title = "start with = to write a formula";
+  input.title = "start with = to write a formula; =js( opens the formula editor";
   span.replaceWith(input);
   input.focus();
   input.select();
@@ -510,6 +591,12 @@ async function inlineEdit(span, current, relPath) {
     else if (e.key === "Escape") finish(false);
   });
   input.addEventListener("blur", () => finish(false));
+  input.addEventListener("input", () => {
+    if (!/^=\s*js\s*\(/.test(input.value)) return;
+    const expr = input.value.slice(1).trim();
+    finish(false);
+    openFx(state.pointer + relPath, expr);
+  });
 }
 
 async function putValue(pointer, value) {
@@ -522,8 +609,10 @@ async function putValue(pointer, value) {
     const body = await resp.json();
     if (!resp.ok) toast(body.error || ("HTTP " + resp.status), true);
     else toast("committed v" + body.version, false);
+    return resp.ok;
   } catch (e) {
     toast(String(e), true);
+    return false;
   }
 }
 
@@ -578,6 +667,694 @@ $("#deleteBtn").addEventListener("click", async () => {
     toast(String(e), true);
   }
 });
+
+// ------------------------------------------------ formula editor
+// A dedicated editor for one formula: syntax highlighting (a transparent
+// textarea over a highlighted <pre>), a formatter, completion from the
+// values the formula's parameters are bound to, and a live preview that
+// asks the server to evaluate the unsaved text. No dependencies — this
+// file stays a single self-contained page.
+const fx = {
+  open: false, path: "", inputs: {}, paramKey: null,
+  timer: null, busy: false, again: false,
+  menu: null, ptrCache: new Map(), cw: 0, lh: 0,
+};
+const JS_KW = new Set(("break case catch class const continue debugger default delete do else " +
+  "extends finally for function if in instanceof let new of return static super switch this " +
+  "throw try typeof var void while yield async await").split(" "));
+const JS_LIT = new Set(["true", "false", "null", "undefined", "NaN", "Infinity"]);
+const JS_OPS = ["=>", "...", "===", "!==", "==", "!=", "<=", ">=", "&&", "||", "??", "?.",
+  "++", "--", "**", "+=", "-=", "*=", "/=", "<<", ">>"];
+const IDENT = /^[A-Za-z_$][\w$]*$/;
+
+// Tokens are {t, s, e, x}: type, start, end, text. Whitespace and comments
+// are tokens too, so concatenating every x reproduces the source exactly.
+function jsTokens(src, base) {
+  const out = [];
+  const n = src.length;
+  let i = 0, prev = null;
+  const push = (t, j) => {
+    const tok = { t, s: i + base, e: j + base, x: src.slice(i, j) };
+    out.push(tok);
+    if (t !== "ws" && t !== "com") prev = tok;
+    i = j;
+  };
+  // A `/` starts a regex only where an expression can start.
+  const regexOk = () => !prev
+    || (prev.t === "pun" && !")]}".includes(prev.x))
+    || (prev.t === "kw" && prev.x !== "this" && prev.x !== "super");
+  const num = /(?:0[xXbBoO][\da-fA-F_]+|(?:\d[\d_]*)?\.?\d[\d_]*(?:[eE][+-]?\d+)?)n?/y;
+  const ident = /[A-Za-z_$][\w$]*/y;
+  while (i < n) {
+    const c = src[i];
+    let j = i + 1;
+    if (/\s/.test(c)) {
+      while (j < n && /\s/.test(src[j])) j++;
+      push("ws", j);
+    } else if (c === "/" && src[j] === "/") {
+      j = src.indexOf("\n", i);
+      push("com", j < 0 ? n : j);
+    } else if (c === "/" && src[j] === "*") {
+      j = src.indexOf("*/", i + 2);
+      push("com", j < 0 ? n : j + 2);
+    } else if (c === '"' || c === "'") {
+      while (j < n && src[j] !== c && src[j] !== "\n") j += src[j] === "\\" ? 2 : 1;
+      push("str", Math.min(n, j < n && src[j] === c ? j + 1 : j));
+    } else if (c === "`") {
+      let depth = 0;
+      while (j < n) {
+        if (src[j] === "\\") { j += 2; continue; }
+        if (src[j] === "`" && depth === 0) break;
+        if (src[j] === "$" && src[j + 1] === "{") { depth++; j += 2; continue; }
+        if (src[j] === "}" && depth > 0) depth--;
+        j++;
+      }
+      push("str", Math.min(n, j + 1));
+    } else if (c === "/" && regexOk()) {
+      let inClass = false;
+      while (j < n && src[j] !== "\n") {
+        if (src[j] === "\\") { j += 2; continue; }
+        if (src[j] === "[") inClass = true;
+        else if (src[j] === "]") inClass = false;
+        else if (src[j] === "/" && !inClass) break;
+        j++;
+      }
+      if (j < n && src[j] === "/") {
+        j++;
+        while (j < n && /[a-z]/i.test(src[j])) j++;
+        push("re", j);
+      } else {
+        push("pun", i + 1);
+      }
+    } else if (/\d/.test(c) || (c === "." && /\d/.test(src[j] || ""))) {
+      num.lastIndex = i;
+      const m = num.exec(src);
+      push("num", m && m[0] ? i + m[0].length : i + 1);
+    } else if (/[A-Za-z_$]/.test(c)) {
+      ident.lastIndex = i;
+      const word = ident.exec(src)[0];
+      push(JS_KW.has(word) ? "kw" : JS_LIT.has(word) ? "lit" : "id", i + word.length);
+    } else {
+      const op = JS_OPS.find((o) => src.startsWith(o, i));
+      push("pun", i + (op ? op.length : 1));
+    }
+  }
+  return out;
+}
+
+// The spreadsheet-style formula grammar, which is also the grammar of a
+// `js(...)` header: a `/` starts a pointer unless it follows a value.
+function classicTokens(src, base) {
+  const out = [];
+  const n = src.length;
+  let i = 0, prevValue = false;
+  const push = (t, j, value) => {
+    out.push({ t, s: i + base, e: j + base, x: src.slice(i, j) });
+    if (t !== "ws") prevValue = value;
+    i = j;
+  };
+  while (i < n) {
+    const c = src[i];
+    let j = i + 1;
+    if (/\s/.test(c)) {
+      while (j < n && /\s/.test(src[j])) j++;
+      push("ws", j);
+    } else if (c === '"' || c === "'") {
+      while (j < n && src[j] !== c) j += src[j] === "\\" ? 2 : 1;
+      j = Math.min(n, j + 1);
+      push(src[i + 1] === "/" ? "ptr" : "str", j, true);
+    } else if (c === "/" && !prevValue) {
+      while (j < n && !" \t\n\r+-*(),'\"".includes(src[j])) j++;
+      push("ptr", j, true);
+    } else if (/[\d.]/.test(c)) {
+      while (j < n && /[\d.]/.test(src[j])) j++;
+      push("num", j, true);
+    } else if (/[A-Za-z_$]/.test(c)) {
+      while (j < n && /[\w$]/.test(src[j])) j++;
+      push("id", j, false);
+    } else {
+      push("pun", j, c === ")");
+    }
+  }
+  return out;
+}
+
+// Where a `js(...)` header ends (just past its `)`), or null for the
+// spreadsheet-style forms.
+function jsHeaderEnd(text) {
+  const m = /^\s*js\s*\(/.exec(text);
+  if (!m) return null;
+  let i = m[0].length;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === '"' || c === "'") {
+      i++;
+      while (i < text.length && text[i] !== c) i += text[i] === "\\" ? 2 : 1;
+    } else if (c === ")") {
+      return i + 1;
+    }
+    i++;
+  }
+  return text.length;
+}
+
+function fxTokens(text) {
+  const end = jsHeaderEnd(text);
+  if (end === null) {
+    const toks = classicTokens(text, 0);
+    for (const t of toks) if (t.t === "id") t.t = "fn";
+    return { js: false, toks, headEnd: 0, params: [] };
+  }
+  const head = classicTokens(text.slice(0, end), 0);
+  const sig = head.filter((t) => t.t !== "ws");
+  const params = [];
+  sig.forEach((t, k) => {
+    if (t.t !== "id") return;
+    if (k === 0) { t.t = "kw"; return; }
+    t.t = "par";
+    const eq = sig[k + 1], ptr = sig[k + 2];
+    if (eq && eq.x === "=" && ptr && ptr.t === "ptr") {
+      const quoted = ptr.x[0] === '"' || ptr.x[0] === "'";
+      const pointer = quoted ? ptr.x.slice(1, -1).replace(/\\(.)/g, "$1") : ptr.x;
+      params.push({ name: t.x, raw: ptr.x, pointer });
+    }
+  });
+  const names = new Set(params.map((p) => p.name));
+  const body = jsTokens(text.slice(end), end);
+  for (const t of body) if (t.t === "id" && names.has(t.x)) t.t = "par";
+  return { js: true, toks: head.concat(body), headEnd: end, params };
+}
+
+function fxHighlight() {
+  const text = $("#fxArea").value;
+  const pre = $("#fxHl");
+  pre.textContent = "";
+  for (const t of fxTokens(text).toks) {
+    if (t.t === "ws" || t.t === "pun" || t.t === "id") {
+      pre.append(t.x);
+    } else {
+      const s = document.createElement("span");
+      s.className = "t-" + t.t;
+      s.textContent = t.x;
+      pre.append(s);
+    }
+  }
+  pre.append("\n"); // a trailing newline in the textarea needs a line here
+  pre.scrollTop = $("#fxArea").scrollTop;
+  pre.scrollLeft = $("#fxArea").scrollLeft;
+}
+
+// ---- formatter
+// Re-breaks and re-indents a js(...) formula. It only ever changes
+// whitespace between tokens; the caller checks that and keeps the original
+// text otherwise.
+function formatBody(toks) {
+  const BLOCK_AFTER = new Set([")", "=>", "{", "}", ";", "else", "try", "finally", "do"]);
+  const SAME_LINE_AFTER_BLOCK = new Set(["else", "catch", "finally", "while"]);
+  // Operators that are only ever binary get a space each side; `+ - * / < >`
+  // can be unary or part of something else, so they are left as typed.
+  const BINARY = new Set(["=", "==", "===", "!=", "!==", "<=", ">=", "&&", "||", "??", "=>",
+    "+=", "-=", "*=", "/="]);
+  const spaced = (t) => t.t === "pun" && BINARY.has(t.x);
+  const lines = [];
+  const stack = []; // open brackets: {ch, block, empty, indent}
+  let cur = "", curIndent = 0, atStart = true, prev = null;
+  const nextSig = (k) => {
+    for (let m = k + 1; m < toks.length; m++) if (toks[m].t !== "ws") return toks[m];
+    return null;
+  };
+  // Is the rest of this source line just a comment?
+  const commentFollows = (k) => {
+    const a = toks[k + 1], b = toks[k + 2];
+    const line = (t) => !!t && t.t === "com" && t.x.startsWith("//");
+    return line(a) || (!!a && a.t === "ws" && !a.x.includes("\n") && line(b));
+  };
+  const newline = (blank) => {
+    if (cur.trim() !== "") lines.push("  ".repeat(curIndent) + cur.trimEnd());
+    cur = "";
+    atStart = true;
+    const last = lines.length ? lines[lines.length - 1] : "";
+    if (blank && last !== "" && !last.endsWith("{")) lines.push("");
+  };
+  toks.forEach((tok, k) => {
+    if (tok.t === "ws") {
+      const breaks = tok.x.split("\n").length - 1;
+      if (breaks) newline(breaks > 1);
+      else if (!atStart && !cur.endsWith(" ")) cur += " ";
+      return;
+    }
+    const closer = tok.t === "pun" && ")]}".includes(tok.x);
+    let top = null;
+    if (closer) {
+      top = stack.pop() || null;
+      if (tok.x === "}" && top && top.block && !top.empty && !atStart) newline(false);
+      if (atStart) curIndent = top ? top.indent : 0;
+    } else if (atStart) {
+      curIndent = stack.length ? stack[stack.length - 1].indent + 1 : 0;
+      if (tok.t === "pun" && (tok.x === "." || tok.x === "?.")) curIndent++;
+    }
+    const isBlock = tok.t === "pun" && tok.x === "{"
+      && (!prev || ((prev.t === "pun" || prev.t === "kw") && BLOCK_AFTER.has(prev.x)));
+    if (!atStart && !cur.endsWith(" ")) {
+      const afterBlock = prev && prev.blockEnd && tok.t === "kw";
+      const afterSep = prev && prev.t === "pun" && ",:;".includes(prev.x)
+        && !(tok.t === "pun" && ",;)]}".includes(tok.x));
+      const control = prev && prev.t === "kw" && tok.x === "("
+        && ["if", "for", "while", "switch", "catch"].includes(prev.x);
+      if (isBlock || afterBlock || afterSep || control || tok.t === "com"
+          || spaced(tok) || (prev && spaced(prev))) cur += " ";
+    }
+    atStart = false;
+    cur += tok.x;
+    const next = nextSig(k);
+    if (tok.t === "pun" && "([{".includes(tok.x)) {
+      const empty = isBlock && next && next.x === "}";
+      stack.push({ ch: tok.x, block: isBlock, empty, indent: curIndent });
+      if (isBlock && !empty && !commentFollows(k)) newline(false);
+    } else if (tok.t === "pun" && tok.x === ";") {
+      const inner = stack[stack.length - 1];
+      if ((!inner || inner.ch === "{") && !commentFollows(k)) newline(false);
+    } else if (closer && tok.x === "}" && top && top.block) {
+      tok.blockEnd = true;
+      const stay = !next || next.t === "pun"
+        || (next.t === "kw" && SAME_LINE_AFTER_BLOCK.has(next.x));
+      if (!stay && !commentFollows(k)) newline(false);
+    }
+    prev = tok;
+  });
+  newline(false);
+  return lines.join("\n");
+}
+
+function fxFormat(text) {
+  const src = text.trim();
+  const { js, toks, headEnd, params } = fxTokens(src);
+  if (!js) return src;
+  const body = toks.filter((t) => t.s >= headEnd);
+  if (!body.some((t) => t.x === "{")) return src;
+  const out = "js(" + params.map((p) => p.name + " = " + p.raw).join(", ") + ") "
+    + formatBody(body).trimStart();
+  // Safety net: formatting may only move whitespace.
+  const sig = (s) => fxTokens(s).toks.filter((t) => t.t !== "ws").map((t) => t.x).join("\u0000");
+  return sig(out) === sig(src) ? out : src;
+}
+
+// ---- inputs (what each parameter is bound to, for completion)
+function summarize(v) {
+  if (v === undefined) return "undefined";
+  if (v === null) return "null";
+  if (Array.isArray(v)) return "[…" + v.length + "]";
+  if (typeof v === "object") return "{…" + Object.keys(v).length + "}";
+  const s = JSON.stringify(v);
+  return s.length > 32 ? s.slice(0, 31) + "…" : s;
+}
+async function fetchPlain(pointer) {
+  try {
+    const resp = await fetch(docUrl(pointer), { headers: { accept: "application/json" } });
+    return resp.ok ? await resp.json() : undefined;
+  } catch { return undefined; }
+}
+async function fxRefreshInputs(force) {
+  const { params } = fxTokens($("#fxArea").value);
+  const key = JSON.stringify(params.map((p) => [p.name, p.pointer]));
+  if (!force && key === fx.paramKey) return;
+  fx.paramKey = key;
+  const values = await Promise.all(params.map((p) => fetchPlain(p.pointer)));
+  if (key !== fx.paramKey) return; // superseded while fetching
+  fx.inputs = {};
+  const strip = $("#fxInputs");
+  strip.textContent = "";
+  params.forEach((p, i) => {
+    fx.inputs[p.name] = values[i];
+    const chip = document.createElement("span");
+    chip.className = "fx-chip" + (values[i] === undefined ? " missing" : "");
+    chip.textContent = p.name + " ← " + p.pointer + "  " + summarize(values[i]);
+    chip.title = values[i] === undefined
+      ? "nothing at " + p.pointer + " — the function receives undefined"
+      : JSON.stringify(values[i], null, 2).slice(0, 2000);
+    strip.append(chip);
+  });
+}
+
+// ---- preview
+function fxSchedule(coalesce) {
+  if (coalesce && fx.timer) return; // document churn must not starve it
+  clearTimeout(fx.timer);
+  fx.timer = setTimeout(() => { fx.timer = null; fxPreview(); }, 350);
+}
+async function fxPreview() {
+  if (!fx.open) return;
+  if (fx.busy) { fx.again = true; return; }
+  const expr = $("#fxArea").value.trim();
+  const status = $("#fxStatus"), out = $("#fxOut");
+  if (!expr) {
+    status.textContent = "empty";
+    out.textContent = "";
+    return;
+  }
+  fx.busy = true;
+  status.textContent = "evaluating…";
+  let cls = "", label, text;
+  try {
+    await fxRefreshInputs(false);
+    const resp = await fetch("/formulas/preview", {
+      method: "POST",
+      headers: { "content-type": "application/json", accept: "application/json", ...WRITE_HEADERS },
+      body: JSON.stringify({ path: fx.path, expr }),
+    });
+    const body = await resp.json();
+    if (!resp.ok) {
+      cls = "err";
+      label = resp.status === 422 ? "cycle — saving would be rejected"
+        : resp.status === 400 ? "does not parse — saving would be rejected"
+        : "HTTP " + resp.status;
+      text = body.error || "";
+    } else {
+      const v = body.value;
+      const isErr = typeof v === "string" && v.startsWith("#ERR");
+      cls = isErr ? "err" : "";
+      label = (isErr ? "error" : "ok") + " · at v" + body.version;
+      text = JSON.stringify(v, null, 2);
+      if (text.length > 20000) text = text.slice(0, 20000) + "\n… (truncated)";
+    }
+  } catch (e) {
+    cls = "err";
+    label = "preview unavailable";
+    text = String(e);
+  }
+  fx.busy = false;
+  if (!fx.open) return;
+  status.textContent = label;
+  status.className = cls;
+  out.textContent = text;
+  out.className = cls;
+  if (fx.again) { fx.again = false; fxPreview(); }
+}
+
+// ---- completion
+const ARRAY_MEMBERS = ["length", "map", "filter", "find", "some", "every", "reduce", "forEach",
+  "includes", "indexOf", "join", "slice", "sort", "flat", "flatMap"];
+const STRING_MEMBERS = ["length", "toLowerCase", "toUpperCase", "trim", "includes", "startsWith",
+  "endsWith", "split", "slice", "replace", "match", "padStart"];
+const BODY_WORDS = ["return", "const", "let", "if", "else", "for", "of", "function", "typeof",
+  "undefined", "null", "true", "false", "Object.keys", "Object.values", "Object.entries",
+  "Array.isArray", "JSON.stringify", "Math.max", "Math.min", "Math.round", "Number", "String"];
+const CHAIN = /([A-Za-z_$][\w$]*(?:\s*(?:\.\s*[A-Za-z_$][\w$]*|\[\s*(?:\d+|"[^"]*"|'[^']*')\s*\]))*)\s*\.\s*([\w$]*)$/;
+const NO_VALUE = Symbol("no value");
+
+// The value an access chain such as `a.b[0]["c"]` reaches in the inputs.
+function resolveChain(chain) {
+  const root = /^[A-Za-z_$][\w$]*/.exec(chain)[0];
+  if (!Object.hasOwn(fx.inputs, root)) return NO_VALUE;
+  let v = fx.inputs[root];
+  const step = /\s*(?:\.\s*([A-Za-z_$][\w$]*)|\[\s*(\d+|"[^"]*"|'[^']*')\s*\])/y;
+  step.lastIndex = root.length;
+  for (let m; (m = step.exec(chain)); ) {
+    let key = m[1] !== undefined ? m[1] : m[2];
+    if (/^["']/.test(key)) key = key.slice(1, -1);
+    if (v === null || typeof v !== "object" || !Object.hasOwn(v, key)) return NO_VALUE;
+    v = v[key];
+  }
+  return v;
+}
+function memberItems(v) {
+  if (Array.isArray(v)) return ARRAY_MEMBERS.map((m) => ({ label: m, hint: m === "length" ? String(v.length) : "array" }));
+  if (typeof v === "string") return STRING_MEMBERS.map((m) => ({ label: m, hint: m === "length" ? String(v.length) : "string" }));
+  if (v === null || typeof v !== "object") return [];
+  return Object.keys(v).map((k) => ({
+    label: k, hint: summarize(v[k]),
+    // keys that aren't identifiers replace the dot with a bracket access
+    bracket: IDENT.test(k) ? null : "[" + JSON.stringify(k) + "]",
+  }));
+}
+function rank(items, partial) {
+  const p = partial.toLowerCase();
+  const starts = [], contains = [];
+  for (const it of items) {
+    const l = it.label.toLowerCase();
+    if (l.startsWith(p)) starts.push(it);
+    else if (p && l.includes(p)) contains.push(it);
+  }
+  return starts.concat(contains).slice(0, 60);
+}
+async function pointerItems(parent) {
+  // Use the live view when the parent lies inside it; otherwise ask once.
+  let v;
+  if (parent === state.pointer || parent.startsWith(state.pointer + "/")) {
+    v = state.value;
+    for (const t of tokens(parent.slice(state.pointer.length))) {
+      v = v !== null && typeof v === "object" ? v[t] : undefined;
+    }
+  } else {
+    if (!fx.ptrCache.has(parent)) fx.ptrCache.set(parent, fetchPlain(parent));
+    v = await fx.ptrCache.get(parent);
+  }
+  if (v === null || typeof v !== "object") return [];
+  const keys = Array.isArray(v) ? v.map((_, i) => String(i)) : Object.keys(v);
+  return keys.map((k) => ({ label: k, insert: escapeToken(k), hint: summarize(v[k]) }));
+}
+
+async function fxComplete(force) {
+  const ta = $("#fxArea");
+  const pos = ta.selectionStart;
+  if (pos !== ta.selectionEnd) return fxCloseMenu();
+  const text = ta.value, before = text.slice(0, pos);
+  const { js, toks, headEnd } = fxTokens(text);
+  if (!js) return fxCloseMenu();
+  // strong: the menu answers what was just typed (a member or a pointer
+  // segment), so Enter accepts it. Word suggestions only accept on Tab —
+  // Enter after a word must stay a newline.
+  let items = [], partial = "", from = pos, strong = true;
+  if (pos <= headEnd) {
+    const m = /=\s*["']?(\/[^\s,)"']*)$/.exec(before);
+    if (!m) return fxCloseMenu();
+    const slash = m[1].lastIndexOf("/");
+    partial = m[1].slice(slash + 1);
+    from = pos - partial.length;
+    items = rank(await pointerItems(m[1].slice(0, slash)), partial);
+    if (ta.selectionStart !== pos || ta.value !== text) return; // typed on meanwhile
+  } else {
+    const at = toks.find((t) => t.s < pos && pos <= t.e);
+    if (at && (at.t === "str" || at.t === "com" || at.t === "re")) return fxCloseMenu();
+    const m = CHAIN.exec(before);
+    if (m) {
+      if (/[.)\]]\s*$/.test(before.slice(0, m.index))) return fxCloseMenu();
+      const v = resolveChain(m[1]);
+      if (v === NO_VALUE) return fxCloseMenu();
+      partial = m[2];
+      from = pos - partial.length;
+      items = rank(memberItems(v), partial);
+      const dot = before.lastIndexOf(".", from - 1);
+      for (const it of items) if (it.bracket) { it.insert = it.bracket; it.from = dot; }
+    } else {
+      const w = /(?:^|[^\w$.])([A-Za-z_$][\w$]*)$/.exec(before);
+      partial = w ? w[1] : "";
+      strong = false;
+      if (!partial && !force) return fxCloseMenu();
+      from = pos - partial.length;
+      const names = Object.keys(fx.inputs).map((n) => ({ label: n, hint: summarize(fx.inputs[n]) }));
+      const words = partial ? BODY_WORDS.map((x) => ({ label: x, hint: "" })) : [];
+      items = rank(names.concat(words), partial);
+    }
+  }
+  if (!items.length || (items.length === 1 && items[0].label === partial)) return fxCloseMenu();
+  fx.menu = { items, sel: 0, from, to: pos, strong };
+  fxRenderMenu();
+}
+function fxRenderMenu() {
+  const el = $("#fxMenu"), ta = $("#fxArea");
+  const { items, sel, to } = fx.menu;
+  el.textContent = "";
+  items.forEach((it, i) => {
+    const row = document.createElement("div");
+    row.className = "fx-item" + (i === sel ? " sel" : "");
+    const name = document.createElement("span");
+    name.textContent = it.label;
+    const hint = document.createElement("span");
+    hint.className = "hint";
+    hint.textContent = it.hint;
+    row.append(name, hint);
+    // mousedown, not click: keep focus (and the selection) in the textarea
+    row.addEventListener("mousedown", (e) => { e.preventDefault(); fx.menu.sel = i; fxAccept(); });
+    el.append(row);
+  });
+  // Monospace and unwrapped, so the caret position is plain arithmetic.
+  if (!fx.cw) {
+    const probe = document.createElement("span");
+    probe.textContent = "0".repeat(100);
+    $("#fxHl").append(probe);
+    fx.cw = probe.getBoundingClientRect().width / 100;
+    fx.lh = parseFloat(getComputedStyle($("#fxHl")).lineHeight);
+    probe.remove();
+  }
+  const lines = ta.value.slice(0, to).split("\n");
+  const box = ta.getBoundingClientRect();
+  el.classList.add("show");
+  const x = 14 + lines[lines.length - 1].length * fx.cw - ta.scrollLeft;
+  const y = 12 + lines.length * fx.lh - ta.scrollTop;
+  el.style.left = Math.max(4, Math.min(x, box.width - el.offsetWidth - 4)) + "px";
+  // flip above the line when there's no room below
+  el.style.top = (y + el.offsetHeight > box.height && y - fx.lh - el.offsetHeight > 0
+    ? y - fx.lh - el.offsetHeight : y) + "px";
+  const cur = el.children[sel];
+  if (cur) cur.scrollIntoView({ block: "nearest" });
+}
+function fxCloseMenu() {
+  fx.menu = null;
+  $("#fxMenu").classList.remove("show");
+}
+function fxAccept() {
+  const { items, sel, from, to } = fx.menu;
+  const it = items[sel];
+  fxCloseMenu();
+  fxInsert(it.insert !== undefined ? it.insert : it.label, it.from !== undefined ? it.from : from, to);
+}
+// Replace [start, end) through the browser's editing pipeline so undo works.
+function fxInsert(text, start, end) {
+  const ta = $("#fxArea");
+  ta.focus();
+  ta.setSelectionRange(start, end);
+  if (!document.execCommand("insertText", false, text)) {
+    ta.setRangeText(text, start, end, "end");
+    ta.dispatchEvent(new Event("input"));
+  }
+}
+
+// ---- wiring
+async function openFx(pointer, expr) {
+  if (state.editing) return;
+  state.editing = true;
+  if (expr === undefined) {
+    expr = "";
+    try {
+      const resp = await fetch(docUrl(pointer) + "?raw=true", { headers: { accept: "application/json" } });
+      const raw = resp.ok ? await resp.json() : null;
+      if (raw && typeof raw === "object" && "$formula" in raw) expr = raw["$formula"];
+    } catch { /* start from an empty formula */ }
+  }
+  Object.assign(fx, { open: true, path: pointer, inputs: {}, paramKey: null, again: false });
+  fx.ptrCache.clear();
+  // Formulas written as one long line open formatted.
+  $("#fxArea").value = expr.includes("\n") ? expr : fxFormat(expr);
+  $("#fxHint").textContent = "formula at " + (pointer || "/");
+  $("#fxOut").textContent = "";
+  $("#fxInputs").textContent = "";
+  $("#view").classList.add("hidden");
+  $("#fx").classList.add("active");
+  fxHighlight();
+  $("#fxArea").focus();
+  fxPreview();
+}
+function closeFx() {
+  fx.open = false;
+  clearTimeout(fx.timer);
+  fx.timer = null;
+  fxCloseMenu();
+  state.editing = false;
+  $("#fx").classList.remove("active");
+  $("#view").classList.remove("hidden");
+  render();
+}
+async function saveFx() {
+  const expr = $("#fxArea").value.trim();
+  if (!expr) { toast("the formula is empty", true); return; }
+  if (await putValue(fx.path, { "$formula": expr })) closeFx();
+}
+$("#fxCancel").addEventListener("click", closeFx);
+$("#fxSave").addEventListener("click", saveFx);
+$("#fxFormat").addEventListener("click", () => {
+  const ta = $("#fxArea");
+  const out = fxFormat(ta.value);
+  if (out !== ta.value) fxInsert(out, 0, ta.value.length);
+  ta.focus();
+});
+$("#fxArea").addEventListener("input", () => {
+  fxHighlight();
+  fxComplete(false);
+  fxSchedule(false);
+});
+$("#fxArea").addEventListener("scroll", () => {
+  $("#fxHl").scrollTop = $("#fxArea").scrollTop;
+  $("#fxHl").scrollLeft = $("#fxArea").scrollLeft;
+  fxCloseMenu();
+});
+$("#fxArea").addEventListener("mousedown", fxCloseMenu);
+$("#fxArea").addEventListener("blur", fxCloseMenu);
+$("#fxArea").addEventListener("keydown", (e) => {
+  const ta = e.target;
+  if (fx.menu) {
+    const n = fx.menu.items.length;
+    // Enter accepts only a menu that answers what was just typed (a member
+    // or a pointer segment); after a plain word it must stay a newline.
+    const accept = e.key === "Tab"
+      || (e.key === "Enter" && fx.menu.strong && !e.ctrlKey && !e.metaKey);
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      fx.menu.sel = (fx.menu.sel + (e.key === "ArrowDown" ? 1 : n - 1)) % n;
+      fxRenderMenu();
+      e.preventDefault();
+      return;
+    }
+    if (accept || e.key === "Escape") {
+      if (accept) fxAccept(); else fxCloseMenu();
+      e.preventDefault();
+      return;
+    }
+    if (e.key === "Enter" || e.key.startsWith("Arrow") || e.key === "Home" || e.key === "End") fxCloseMenu();
+    if (e.key !== "Enter") return;
+  }
+  const pos = ta.selectionStart;
+  const lineStart = ta.value.lastIndexOf("\n", pos - 1) + 1;
+  const line = ta.value.slice(lineStart, pos);
+  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+    e.preventDefault();
+    saveFx();
+  } else if (e.ctrlKey && e.key === " ") {
+    e.preventDefault();
+    fxComplete(true);
+  } else if (e.key === "Tab" && !e.shiftKey) {
+    e.preventDefault();
+    fxInsert("  ", pos, ta.selectionEnd);
+  } else if (e.key === "Enter") {
+    // keep the current indent; one level deeper after an opening bracket
+    e.preventDefault();
+    const indent = /^ */.exec(line)[0] + (/[{(\[]\s*$/.test(line) ? "  " : "");
+    fxInsert("\n" + indent, pos, ta.selectionEnd);
+  } else if (e.key === "}" && pos === ta.selectionEnd && /^ {2,}$/.test(line)) {
+    // a closing brace on an otherwise blank line steps back one level
+    e.preventDefault();
+    fxInsert("}", pos - 2, pos);
+  }
+});
+
+// Which paths hold formulas, so the tree can offer the editor on any of
+// them — including ones whose value is an object or array, which have no
+// scalar to click.
+let formulaTimer = null;
+function refreshFormulas() {
+  if (ns !== "/doc" || formulaTimer) return;
+  formulaTimer = setTimeout(async () => {
+    formulaTimer = null;
+    try {
+      const resp = await fetch("/formulas", { headers: { accept: "application/json" } });
+      if (!resp.ok) return;
+      const next = new Map((await resp.json()).formulas.map((f) => [f.path, f.expr]));
+      const same = next.size === state.formulas.size
+        && [...next].every(([p, x]) => state.formulas.get(p) === x);
+      state.formulas = next;
+      if (!same && !state.editing) render();
+    } catch { /* the badges are a convenience */ }
+  }, 300);
+}
+function formulaBadge(relPath) {
+  const expr = state.formulas.get(state.pointer + relPath);
+  if (expr === undefined) return null;
+  const b = document.createElement("span");
+  b.className = "fx-badge";
+  b.textContent = "ƒ";
+  b.title = "edit formula: " + (expr.length > 300 ? expr.slice(0, 300) + "…" : expr);
+  b.addEventListener("click", () => openFx(state.pointer + relPath, expr));
+  return b;
+}
 
 // ------------------------------------------------ event log
 function logEvent(version, paths, meta) {
@@ -713,11 +1490,17 @@ function connect() {
       setVersion(msg.version);
       logEvent(msg.version, msg.resync ? "resync snapshot" : "initial snapshot", true);
       if (!state.editing) render();
+      refreshFormulas();
     } else if (msg.type === "change") {
       applyPatch(msg.patch);
       setVersion(msg.version);
       logEvent(msg.version, msg.patch.map((o) => o.op + " " + (o.path || "/")).join("  "));
-      if (state.editing) {
+      refreshFormulas();
+      if (fx.open) {
+        // keep the preview and the completion inputs current
+        fx.paramKey = null;
+        fxSchedule(true);
+      } else if (state.editing) {
         const note = $("#staleNote");
         note.textContent = "⚠ v" + msg.version + " arrived while editing — saving will overwrite it";
         note.classList.add("show");

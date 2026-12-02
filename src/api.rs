@@ -11,6 +11,8 @@
 //!   POST   /txn                     {"ops": [...], "conditions": [...]}
 //!   GET    /formulas                every formula in the document
 //!                                   (path + expression, off the index)
+//!   POST   /formulas/preview        {"path", "expr"} — evaluate a formula
+//!                                   without saving it
 //!   GET    /info[/{path}]           server liveness metadata — a read-only
 //!                                   sibling namespace backed by its own
 //!                                   in-memory store, so its once-a-second
@@ -53,6 +55,7 @@ use serde_json::{json, Value};
 
 use crate::auth::{self, Auth, Caller, Perm};
 use crate::error::StoreError;
+use crate::formulas;
 use crate::meta::Stamp;
 use crate::model::{self, from_value, get_at, to_plain_value, Node, PlainView, Pointer};
 use crate::store::{Condition, Op, Store};
@@ -85,6 +88,7 @@ pub fn router_with_auth(doc: Arc<Store>, info: Arc<Store>, auth: Option<Arc<Auth
         )
         .route("/txn", post(txn_handler))
         .route("/formulas", get(formulas_handler))
+        .route("/formulas/preview", post(preview_handler))
         .with_state(doc)
         // /info is a sibling namespace over its own store, GET-only (reads,
         // the UI, and WebSocket subscriptions all negotiate off GET; writes
@@ -644,6 +648,46 @@ async fn formulas_handler(
         .map(|(path, info)| json!({ "path": path.to_string(), "expr": info.expr }))
         .collect();
     Ok(Json(json!({ "version": head.version, "formulas": formulas })).into_response())
+}
+
+#[derive(Deserialize)]
+struct PreviewRequest {
+    /// Where the formula would be stored.
+    path: String,
+    expr: String,
+}
+
+/// Dry run: what would `expr` evaluate to if it were written at `path`
+/// right now? Nothing is committed. Authorized exactly like writing the
+/// formula would be (`formula` on the path, read on every dependency), so
+/// a preview can never reveal more than a saved formula could. Evaluation
+/// errors come back as the `#ERR: ...` value a commit would store; a parse
+/// error is 400 and a dependency on the formula's own path is 422.
+async fn preview_handler(
+    State(store): State<Arc<Store>>,
+    Extension(caller): Extension<Caller>,
+    Json(req): Json<PreviewRequest>,
+) -> ApiResult {
+    let path = Pointer::parse(&req.path)?;
+    caller.require(Perm::Formula, &path)?;
+    // Parse first so denied dependencies are reported before anything runs.
+    let ast = formulas::parse(&req.expr)?;
+    for dep in formulas::dependencies(&ast) {
+        if !caller.allows(Perm::Read, &dep) {
+            return Err(caller
+                .deny(format!(
+                    "formula at {path} reads {dep}, which you cannot read"
+                ))
+                .into());
+        }
+    }
+    let head = store.head();
+    let version = head.version;
+    // JavaScript bodies can run up to their time limit.
+    let (info, value) =
+        commit_blocking(move || formulas::preview(&req.expr, &path, &head.root)).await?;
+    let deps: Vec<String> = info.deps.iter().map(|d| d.to_string()).collect();
+    Ok(Json(json!({ "version": version, "value": value, "deps": deps })).into_response())
 }
 
 // ------------------------------------------------------------------ /info ticker

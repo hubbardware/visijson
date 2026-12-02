@@ -668,6 +668,24 @@ fn parse_info(expr: &str) -> Result<FormulaInfo> {
     })
 }
 
+/// Evaluate `expr` as if it were stored at `path`, against `root`, without
+/// committing anything. Returns the parsed formula (for its dependency list)
+/// and the value a commit would cache: the result, or an `#ERR: ...` string.
+/// A parse error is `FormulaParse`; a dependency overlapping `path` is
+/// `FormulaCycle`. Cycles through other formulas are not detected here —
+/// only a commit sees those.
+pub fn preview(expr: &str, path: &Pointer, root: &Arc<Node>) -> Result<(FormulaInfo, Value)> {
+    let info = parse_info(expr)?;
+    if info.deps.iter().any(|d| d.overlaps(path)) {
+        return Err(StoreError::FormulaCycle(path.to_string()));
+    }
+    let value = match eval(&info.ast, root) {
+        Ok(v) => v,
+        Err(msg) => Value::String(format!("#ERR: {msg}")),
+    };
+    Ok((info, value))
+}
+
 /// Scan the entire tree for formulas. Used once per store open / recovery;
 /// per-commit maintenance goes through `update_index`.
 ///

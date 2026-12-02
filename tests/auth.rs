@@ -108,6 +108,17 @@ impl Server {
             .status()
     }
 
+    async fn preview(&self, token: &str, path: &str, expr: &str) -> reqwest::StatusCode {
+        self.http
+            .post(self.url("/formulas/preview"))
+            .bearer_auth(token)
+            .json(&json!({"path": path, "expr": expr}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    }
+
     async fn get(&self, token: Option<&str>, path: &str) -> reqwest::Response {
         let mut req = self.http.get(self.url(path));
         if let Some(t) = token {
@@ -365,7 +376,21 @@ async fn formulas_need_formula_perm_and_read_on_their_dependencies() {
     let peek = json!({"$formula": "/salary"});
     assert_eq!(s.put(&token, "/views/peek", peek).await, 403);
 
+    // Preview is authorized like the write it stands in for: otherwise it
+    // would be a way to read /salary without read access.
+    assert_eq!(s.preview(&token, "/views/peek", "/salary").await, 403);
+    assert_eq!(
+        s.preview(&token, "/views/peek", "js(x = /salary) { return x }")
+            .await,
+        403
+    );
+    assert_eq!(s.preview(&token, "/raw/x", "1 + 1").await, 403);
+
     s.grant(&me, "/raw", &["read"]).await;
+    assert_eq!(
+        s.preview(&token, "/views/total", "/raw/a + /raw/b").await,
+        200
+    );
     assert_eq!(s.put(&token, "/views/total", sum).await, 200);
     assert_eq!(s.doc.get("/views/total").unwrap(), Some(json!(5)));
 

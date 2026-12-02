@@ -276,6 +276,70 @@ async fn formulas_over_rest() {
 }
 
 #[tokio::test]
+async fn formula_preview_evaluates_without_committing() {
+    let (base, store, _info) = serve().await;
+    store
+        .put(
+            "",
+            json!({"a": {"n": 2}, "b": 5, "f": {"$formula": "/b + 1"}}),
+        )
+        .unwrap();
+    let before = store.head().version;
+    let client = reqwest::Client::new();
+    let preview = |path: &str, expr: &str| {
+        client
+            .post(format!("{base}/formulas/preview"))
+            .json(&json!({"path": path, "expr": expr}))
+            .send()
+    };
+
+    // A JavaScript formula over two inputs, one of them another formula.
+    let resp = preview("/out", "js(a = /a, f = /f) { return a.n * f }")
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["value"], json!(12));
+    assert_eq!(body["deps"], json!(["/a", "/f"]));
+    assert_eq!(body["version"], json!(before));
+
+    // The other formula forms preview too.
+    let body: Value = preview("/out", "/b * 2")
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(body["value"], json!(10));
+
+    // Evaluation errors are the value a commit would store, not a failure.
+    let resp = preview("/out", "js(a = /a) { return a.missing.x }")
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    let v = body["value"].as_str().unwrap();
+    assert!(v.starts_with("#ERR: js: TypeError"), "got {v}");
+
+    // What a commit would reject outright is rejected the same way.
+    assert_eq!(
+        preview("/out", "js(a) { return a }")
+            .await
+            .unwrap()
+            .status(),
+        400
+    );
+    // A dependency on the formula's own path, or on a subtree holding it.
+    for (path, expr) in [("/out", "js(me = /out) { return me }"), ("/a/n", "/a + 1")] {
+        assert_eq!(preview(path, expr).await.unwrap().status(), 422);
+    }
+
+    // Nothing was written.
+    assert_eq!(store.head().version, before);
+    assert_eq!(store.get("/out").unwrap(), None);
+}
+
+#[tokio::test]
 async fn browsers_get_the_embedded_ui_api_clients_get_json() {
     let (base, store, _info) = serve().await;
     store.put("/a", json!(1)).unwrap();
